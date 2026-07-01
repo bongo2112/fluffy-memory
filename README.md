@@ -9,11 +9,12 @@ mkdir -p human-test/{src,samples} && cd human-test
 # 2. Download a sample face image (or put your own images in samples/)
 curl -sL "https://upload.wikimedia.org/wikipedia/commons/thumb/0/05/Devon_Murray_Cropped.jpg/220px-Devon_Murray_Cropped.jpg" -o samples/face1.jpg && curl -sL "https://upload.wikimedia.org/wikipedia/commons/thumb/8/8d/President_Barack_Obama.jpg/220px-President_Barack_Obama.jpg" -o samples/face2.jpg
 
-# 3. Create Dockerfile
+
+# 3.  Dockerfile with correct dependencies
 cat > Dockerfile << 'EOF'
 FROM node:20-slim
 
-# Install system dependencies for canvas/sharp (image processing on CPU)
+# Install system dependencies for canvas and tfjs-node native build
 RUN apt-get update && apt-get install -y --no-install-recommends \
     python3 make g++ \
     libcairo2-dev libpango1.0-dev libjpeg-dev libgif-dev librsvg2-dev \
@@ -21,30 +22,30 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-# Install @vladmandic/human (CPU-only, no CUDA)
+# Install @vladmandic/human and native tfjs-node for CPU multi-threading
 RUN npm init -y && \
-    npm install @vladmandic/human @vladmandic/tfjs @vladmandic/tfjs-node
+    npm install @vladmandic/human @tensorflow/tfjs @tensorflow/tfjs-node
 
 COPY src/ ./src/
 COPY samples/ ./samples/
 
 ENV NODE_ENV=production
-ENV HUMAN_BACKEND=cpu
 
 CMD ["node", "src/test.js"]
 EOF
 
-# 4. Create test script
+# 2. Overwrite test script to use the native tensorflow backend
 cat > src/test.js << 'JSEOF'
 const fs = require('fs');
 const path = require('path');
+// Force load native TFJS Node bindings for CPU multi-threading & XNNPACK
+require('@tensorflow/tfjs-node'); 
 const Human = require('@vladmandic/human').default;
 
 // Configure Human for CPU with multi-threading
 const config = {
   modelBasePath: 'https://cdn.jsdelivr.net/npm/@vladmandic/human/models/',
-  backend: { name: 'cpu' },
-  // Enable multi-threading
+  backend: { name: 'tensorflow' }, // 'tensorflow' uses the native tfjs-node backend
   thread: true,
   debug: true,
   face: {
@@ -70,10 +71,8 @@ async function loadHuman() {
   await human.load();
   console.log('Models loaded successfully!');
   
-  // Check threading status
-  const envInfo = human.env;
   console.log('\n=== Environment Info ===');
-  console.log('Backend:', envInfo.backends);
+  console.log('Backend:', human.env.backends);
   console.log('Threads:', human.config.thread);
   console.log('TFJS version:', human.tf.version_core);
   
@@ -107,27 +106,22 @@ async function detectFace(human, imagePath) {
 }
 
 function faceMatch(embedding1, embedding2) {
-  // Calculate cosine similarity between two face descriptors
   if (!embedding1 || !embedding2) return -1;
-  
   let dot = 0, mag1 = 0, mag2 = 0;
   for (let i = 0; i < embedding1.length; i++) {
     dot += embedding1[i] * embedding2[i];
     mag1 += embedding1[i] * embedding1[i];
     mag2 += embedding2[i] * embedding2[i];
   }
-  const similarity = dot / (Math.sqrt(mag1) * Math.sqrt(mag2));
-  return similarity;
+  return dot / (Math.sqrt(mag1) * Math.sqrt(mag2));
 }
 
 async function main() {
   const human = await loadHuman();
   
-  // Warm up
   console.log('\nWarming up...');
   await human.warmup();
   
-  // Get sample images
   const samplesDir = path.join(__dirname, '..', 'samples');
   const files = fs.readdirSync(samplesDir).filter(f => /\.(jpg|jpeg|png)$/i.test(f));
   
@@ -136,7 +130,6 @@ async function main() {
     return;
   }
   
-  // Detect faces in all images
   const detections = [];
   for (const file of files) {
     const imagePath = path.join(samplesDir, file);
@@ -146,7 +139,6 @@ async function main() {
     }
   }
   
-  // Face Matching / Face ID test
   console.log('\n=== Face Matching / Face ID Test ===');
   if (detections.length >= 2) {
     for (let i = 0; i < detections.length; i++) {
@@ -162,10 +154,8 @@ async function main() {
     }
   }
   
-  // Print performance info
   console.log('\n=== Performance Metrics ===');
   console.log('Last detection perf:', human.performance);
-  
   console.log('\n=== Test Complete ===');
 }
 
@@ -175,33 +165,10 @@ main().catch(err => {
 });
 JSEOF
 
-# 5. Build and run
+# 3. Build and Run
 docker build -t human-test . && docker run --rm -v "$(pwd)/samples:/app/samples" human-test
 ```
 
-## Alternative: Single Docker Run (No Local Files)
-
-If you just want to pull and run a quick test:
-
-```bash
-docker run --rm -it node:20-slim bash -c "apt-get update && apt-get install -y python3 make g++ libcairo2-dev libpango1.0-dev libjpeg-dev libgif-dev librsvg2-dev && npm init -y && npm install @vladmandic/human @vladmandic/tfjs @vladmandic/tfjs-node && node -e \"
-const Human = require('@vladmandic/human').default;
-const human = new Human({
-  modelBasePath: 'https://cdn.jsdelivr.net/npm/@vladmandic/human/models/',
-  backend: { name: 'cpu' },
-  thread: true,
-  debug: true,
-  face: { detector: { enabled: true }, description: { enabled: true }, mesh: { enabled: true } },
-  body: { enabled: false }, hand: { enabled: false }, object: { enabled: false }
-});
-human.load().then(() => human.warmup()).then(() => {
-  console.log('=== Human Ready ===');
-  console.log('Backend:', human.env.backends);
-  console.log('Threads:', human.config.thread);
-  console.log('Models loaded. Ready for face detection!');
-});
-\""
-```
 
 ## What Each Test Does
 
